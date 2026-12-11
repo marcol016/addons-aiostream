@@ -1,0 +1,107 @@
+name: addons-latinos
+
+services:
+  animeav1-addon:
+    build:
+      context: .
+      dockerfile: docker/animeav1.Dockerfile
+    container_name: animeav1-addon
+    hostname: animeav1-addon
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      ANIMEAV1_PORT: "3002"
+      ANIMEAV1_URL: "${ANIMEAV1_URL:-https://animeav1.com}"
+      ANIMEAV1_PUBLIC_URL: "${ANIMEAV1_PUBLIC_URL:-http://animeav1-addon:3002}"
+      REQUEST_TIMEOUT_MS: "${REQUEST_TIMEOUT_MS:-9000}"
+      CACHE_TTL_META_MS: "${CACHE_TTL_META_MS:-1800000}"
+      CACHE_TTL_STREAM_MS: "${CACHE_TTL_STREAM_MS:-600000}"
+      TMDB_API_KEY: "${TMDB_API_KEY:-}"
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${ANIMEAV1_PORT:-3002}:3002"
+    networks:
+      - addons_net
+
+  cinecalidad-addon:
+    build:
+      context: .
+      dockerfile: docker/cinecalidad.Dockerfile
+    container_name: cinecalidad-addon
+    hostname: cinecalidad-addon
+    init: true
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,size=512m
+    mem_limit: 1536m
+    cpus: 2.0
+    environment:
+      CINECALIDAD_PORT: "3003"
+      MAX_CONCURRENT_PAGES: "${MAX_CONCURRENT_PAGES:-4}"
+      CINECALIDAD_URL: "${CINECALIDAD_URL:-https://www.cinecalidad.am}"
+      CINECALIDAD_PUBLIC_URL: "${CINECALIDAD_PUBLIC_URL:-http://cinecalidad-addon:3003}"
+      CINECALIDAD_PROXY_URL: "${CINECALIDAD_PROXY_URL:-}"
+      CACHE_TTL_STREAM_MS: "${CACHE_TTL_STREAM_MS:-2700000}"
+      TMDB_API_KEY: "${TMDB_API_KEY:-}"
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${CINECALIDAD_PORT:-3003}:3003"
+    networks:
+      - addons_net
+
+  repelis28-addon:
+    build:
+      context: .
+      dockerfile: docker/repelis28.Dockerfile
+    container_name: repelis28-addon
+    hostname: repelis28-addon
+    init: true
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,size=512m
+    mem_limit: 1536m
+    cpus: 2.0
+    environment:
+      REPELIS28_PORT: "3004"
+      MAX_CONCURRENT_PAGES: "${MAX_CONCURRENT_PAGES:-4}"
+      REPELIS28_URL: "${REPELIS28_URL:-https://repelis28.org}"
+      REPELIS28_PUBLIC_URL: "${REPELIS28_PUBLIC_URL:-http://repelis28-addon:3004}"
+      REPELIS28_PROXY_URL: "${REPELIS28_PROXY_URL:-}"
+      CACHE_TTL_STREAM_MS: "${CACHE_TTL_STREAM_MS:-2700000}"
+      TMDB_API_KEY: "${TMDB_API_KEY:-}"
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${REPELIS28_PORT:-3004}:3004"
+    networks:
+      - addons_net
+
+  mhdflix-addon:
+    build:
+      context: .
+      dockerfile: docker/mhdflix.Dockerfile
+    container_name: mhdflix-addon
+    hostname: mhdflix-addon
+    init: true
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,size=512m
+    mem_limit: 1536m
+    cpus: 2.0
+    environment:
+      MHDFLIX_PORT: "3005"
+      MAX_CONCURRENT_PAGES: "${MAX_CONCURRENT_PAGES:-4}"
+      MHDFLIX_URL: "${MHDFLIX_URL:-https://ww2.mhdflix.com}"
+      MHDFLIX_PUBLIC_URL: "${MHDFLIX_PUBLIC_URL:-http://mhdflix-addon:3005}"
+      MHDFLIX_PROXY_URL: "${MHDFLIX_PROXY_URL:-}"
+      CACHE_TTL_STREAM_MS: "${CACHE_TTL_STREAM_MS:-2700000}"
+      TMDB_API_KEY: "${TMDB_API_KEY:-}"
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${MHDFLIX_PORT:-3005}:3005"
+    networks:
+      - addons_net
+
+networks:
+  addons_net:
+    driver: bridge

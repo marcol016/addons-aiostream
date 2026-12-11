@@ -1,0 +1,19 @@
+# syntax=docker/dockerfile:1.7
+.git
+.github
+.env
+.env.*
+!.env.example
+node_modules
+npm-debug.log*
+*.log
+*.md
+*.session*
+*.db
+*.sqlite*
+data/
+downloads/
+storage/
+logs/
+.DS_Store
+Thumbs.db

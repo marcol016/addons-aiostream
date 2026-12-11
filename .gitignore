@@ -1,0 +1,27 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies & logs
+node_modules/
+npm-debug.log*
+logs/
+*.log
+
+# Local data, sessions & databases
+data/
+downloads/
+storage/
+*.session*
+*.db
+*.sqlite*
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Internal notes (never published)
+ANALISIS.md

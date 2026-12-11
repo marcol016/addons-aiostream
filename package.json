@@ -1,0 +1,17 @@
+{
+  "name": "addons-latinos",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Stremio/AIOStreams addons for Latin American sources (AnimeAV1, Cinecalidad, Repelis28, Mhdflix)",
+  "scripts": {
+    "start:animeav1": "node addons/animeav1/index.js",
+    "start:cinecalidad": "node addons/cinecalidad/index.js",
+    "start:repelis28": "node addons/repelis28/index.js",
+    "start:mhdflix": "node addons/mhdflix/index.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "playwright": "^1.48.0",
+    "undici": "^6.19.0"
+  }
+}
