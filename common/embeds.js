@@ -6,6 +6,9 @@ const { DEFAULT_UA } = require("./util");
 
 const MAX_CONCURRENT_PAGES = Number(process.env.MAX_CONCURRENT_PAGES || 2);
 const PAGE_ACQUIRE_TIMEOUT_MS = Number(process.env.PAGE_ACQUIRE_TIMEOUT_MS || 20000);
+// Optional: set PLAYWRIGHT_CHANNEL (e.g. "chrome") to override Chromium.
+// Google Chrome is not available on linux/arm64, so Chromium is the default.
+const PLAYWRIGHT_CHANNEL = process.env.PLAYWRIGHT_CHANNEL || undefined;
 const AD_HOST_RE = /doubleclick|googlesyndication|google-analytics|tiktokcdn|adservice|analytics/i;
 const MEDIA_URL_RE = /(?:master|playlist|index[^/]*)\.(?:m3u8|txt)(\?|$)|\.mp4(\?|$)/i;
 
@@ -126,13 +129,15 @@ function createBrowserManager({ proxyUrl = "", name = "addon" } = {}) {
 
   function getContext() {
     if (!contextPromise) {
+      const launchOptions = {
+        headless: true,
+        proxy: parseProxyOption(proxyUrl),
+        args: ["--no-sandbox"],
+      };
+      if (PLAYWRIGHT_CHANNEL) launchOptions.channel = PLAYWRIGHT_CHANNEL;
+
       contextPromise = chromium
-        .launchPersistentContext("", {
-          channel: "chrome",
-          headless: true,
-          proxy: parseProxyOption(proxyUrl),
-          args: ["--no-sandbox"],
-        })
+        .launchPersistentContext("", launchOptions)
         .then((ctx) => {
           ctx.on("close", () => {
             contextPromise = null;

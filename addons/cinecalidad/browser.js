@@ -5,6 +5,9 @@ const { DEFAULT_UA } = require("../../common/util");
 
 const PROXY_URL = process.env.CINECALIDAD_PROXY_URL || "";
 const UA = process.env.USER_AGENT || DEFAULT_UA;
+// Optional: set PLAYWRIGHT_CHANNEL (e.g. "chrome") to override Chromium.
+// Google Chrome is not available on linux/arm64, so Chromium is the default.
+const PLAYWRIGHT_CHANNEL = process.env.PLAYWRIGHT_CHANNEL || undefined;
 
 function proxyOption() {
   try {
@@ -22,13 +25,15 @@ let contextPromise = null;
 
 function getContext() {
   if (!contextPromise) {
+    const launchOptions = {
+      headless: true,
+      proxy: proxyOption(),
+      args: ["--no-sandbox"],
+    };
+    if (PLAYWRIGHT_CHANNEL) launchOptions.channel = PLAYWRIGHT_CHANNEL;
+
     contextPromise = chromium
-      .launchPersistentContext("", {
-        channel: "chrome",
-        headless: true,
-        proxy: proxyOption(),
-        args: ["--no-sandbox"],
-      })
+      .launchPersistentContext("", launchOptions)
       .then((ctx) => {
         ctx.on("close", () => {
           contextPromise = null;

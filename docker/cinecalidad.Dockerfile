@@ -13,7 +13,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev && \
-    npx playwright install --with-deps chromium chrome && \
+    npx playwright install --with-deps chromium && \
     chmod -R 755 /ms-playwright && \
     rm -rf /var/lib/apt/lists/*
 
