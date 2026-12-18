@@ -4,118 +4,40 @@ const express = require("express");
 const dns = require("dns").promises;
 const { Readable } = require("stream");
 const { fetchWithTimeout, DEFAULT_UA } = require("./util");
+const {
+  normalizeHost,
+  buildProxyPath,
+  buildProxyUrl,
+  analyzePlaylist,
+  renderPlaylist,
+  rewriteM3u8,
+  configFromEnv,
+} = require("./hls");
+const {
+  validateVariantsEnabled,
+  validateSegmentsEnabled,
+  probeTimeoutMs,
+  validateVariants,
+  probeSegments,
+  cacheGetProbe,
+  cacheSetProbe,
+  fetchUpstreamWithRetry,
+  safeLogTarget,
+} = require("./hls-probe");
 
-// Extensions that ffmpeg's HLS demuxer accepts for segments/sub-resources.
-const ALLOWED_EXT = new Set([
-  "ts", "m4s", "mp4", "m4v", "m4a", "mp3", "aac", "ac3", "ec3",
-  "key", "vtt", "webvtt", "cmfv", "cmfa", "ogg", "opus", "m3u8",
-]);
-
-function targetExt(absoluteUrl) {
-  try {
-    const m = new URL(absoluteUrl).pathname.match(/\.([a-z0-9]{1,8})$/i);
-    return m ? m[1].toLowerCase() : "";
-  } catch (_) {
-    return "";
-  }
-}
-
-// Builds the relative proxy path. When the real extension is not on ffmpeg's allowlist
-// (e.g. zilla serves fMP4 segments as .html), we substitute `extHint` so ffmpeg will
-// accept the segment URL instead of failing with "not in allowed_segment_extensions".
-function buildProxyPath(absoluteUrl, referer, ua, extHint, cookie, xvs) {
-  const params = new URLSearchParams();
-  params.set("url", absoluteUrl);
-  if (referer) params.set("referer", referer);
-  if (ua) params.set("ua", ua);
-  if (cookie) params.set("cookie", cookie);
-  if (xvs) params.set("xvs", xvs);
-  const real = targetExt(absoluteUrl);
-  const ext = ALLOWED_EXT.has(real) ? real : extHint || "";
-  const path = ext ? `/proxy/stream.${ext}` : "/proxy";
-  return `${path}?${params.toString()}`;
-}
-
-function buildProxyUrl(absoluteUrl, referer, ua, extHint, cookie, xvs) {
-  return buildProxyPath(absoluteUrl, referer, ua, extHint, cookie, xvs);
-}
-
-function uriHintFor(line, hasFmp4) {
-  if (/^#EXT-X-MAP/i.test(line)) return "mp4";
-  if (/^#EXT-X-KEY/i.test(line)) return "key";
-  if (/^#EXT-X-MEDIA/i.test(line)) return "m3u8";
-  if (/^#EXT-X-I-FRAME/i.test(line)) return "m4s";
-  return hasFmp4 ? "m4s" : "ts";
-}
-
-function rewriteM3u8(text, baseUrl, referer, ua, cookie, xvs, inheritQuery) {
-  const hasFmp4 = /#EXT-X-MAP/i.test(text);
-  const resolveUrl = (uri) => {
-    const abs = new URL(uri, baseUrl);
-    // vimeos.net a veces devuelve URIs relativas (sin su propio query) que requieren
-    // los parametros firmados (pg/s/e/pt) del master. Heredamos el query en ese caso.
-    if (inheritQuery && !abs.search) {
-      try {
-        const base = new URL(baseUrl);
-        if (base.search) abs.search = base.search;
-      } catch (_) {
-        /* ignore */
-      }
-    }
-    return abs.toString();
-  };
-  return text
-    .split(/\r?\n/)
-    .map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return line;
-      if (trimmed.startsWith("#")) {
-        // Rewrite URI="..." attributes (EXT-X-KEY, EXT-X-MAP, EXT-X-MEDIA)
-        return trimmed.replace(/URI="([^"]+)"/g, (_m, uri) => {
-          try {
-            const abs = resolveUrl(uri);
-            return `URI="${buildProxyPath(abs, referer, ua, uriHintFor(trimmed, hasFmp4), cookie, xvs)}"`;
-          } catch (_) {
-            return `URI="${uri}"`;
-          }
-        });
-      }
-      try {
-        const abs = resolveUrl(trimmed);
-        return buildProxyPath(abs, referer, ua, hasFmp4 ? "m4s" : "ts", cookie, xvs);
-      } catch (_) {
-        return line;
-      }
-    })
-    .join("\n");
-}
-
-function isRetryableStatus(status) {
-  return status === 403 || status === 429 || (status >= 500 && status <= 599);
-}
-
-// Some morencius segment CDNs (e.g. acek-cdn) intermittently answer 403/429/5xx or
-// reset the connection under load. Retry a few times with backoff before giving up so
-// a transient block doesn't stall playback on the segment.
-async function fetchUpstreamWithRetry(target, headers, timeoutMs, attempts = 3) {
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    if (attempt > 0) {
-      await new Promise((r) => setTimeout(r, attempt === 1 ? 300 : 900));
-    }
-    try {
-      const resp = await fetchWithTimeout(target, { headers, redirect: "follow" }, timeoutMs);
-      if (!isRetryableStatus(resp.status) || attempt === attempts - 1) return resp;
-      try {
-        if (resp.body) await resp.body.cancel();
-      } catch (_) {
-        /* ignore */
-      }
-    } catch (err) {
-      if (attempt === attempts - 1) throw err;
-    }
-  }
-  // Unreachable: last attempt always returns or throws.
-  throw new Error("upstream_retry_exhausted");
+function logDropped(dropped) {
+  if (!dropped.length) return;
+  const reasons = {};
+  for (const d of dropped) reasons[d.reason] = (reasons[d.reason] || 0) + 1;
+  const summary = Object.entries(reasons)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(",");
+  // eslint-disable-next-line no-console
+  console.warn(
+    `[proxy] sanitized playlist: dropped=${dropped.length} (${summary}) sample=${safeLogTarget(
+      dropped[0].url
+    )}`
+  );
 }
 
 // ---------------- SSRF protection ----------------
@@ -193,8 +115,8 @@ function isVimeosHost(hostname) {
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_IEND = Buffer.from([0x49, 0x45, 0x4e, 0x44]);
 
-// Some hosts (e.g. morencius/vidhide on tiktokcdn) prepend a 1x1 PNG header before MPEG-TS packets.
-// Returns the byte offset where MPEG-TS (0x47 sync) begins, or 0 if not PNG-wrapped.
+// Some hosts (e.g. vidhide/morencius) prepend a 1x1 PNG header before MPEG-TS
+// packets. Returns the byte offset where MPEG-TS (0x47 sync) begins, or 0.
 function findTsAfterPng(buf) {
   if (!buf || buf.length < 16 || !buf.subarray(0, 8).equals(PNG_SIG)) return 0;
   const iend = buf.indexOf(PNG_IEND, 8);
@@ -257,19 +179,39 @@ function proxyRouter() {
     }
     if (req.headers.range) headers.Range = req.headers.range;
 
-    let upstream;
-    try {
-      upstream = await fetchUpstreamWithRetry(
-        target,
-        headers,
-        Number(process.env.PROXY_TIMEOUT_MS || 20000)
-      );
-    } catch (err) {
-      return res.status(502).json({ error: "proxy_failed", message: String(err && err.message) });
-    }
+    // Abort upstream work if the player disconnects (keepalive/abort hygiene).
+    const abortController = new AbortController();
+    const abort = () => {
+      try {
+        abortController.abort();
+      } catch (_) {
+        /* ignore */
+      }
+    };
+    req.once("aborted", abort);
+    const onResClose = () => {
+      if (!res.writableEnded) abort();
+    };
+    res.once("close", onResClose);
 
     try {
+      let upstream;
+      try {
+        upstream = await fetchUpstreamWithRetry(
+          target,
+          headers,
+          Number(process.env.PROXY_TIMEOUT_MS || 20000),
+          3,
+          abortController.signal
+        );
+      } catch (err) {
+        if (abortController.signal.aborted) return;
+        return res.status(502).json({ error: "proxy_failed", message: String(err && err.message) });
+      }
+
       if (!upstream.ok && upstream.status !== 206) {
+        // eslint-disable-next-line no-console
+        console.warn(`[proxy] upstream ${safeLogTarget(target)} status=${upstream.status}`);
         res.status(upstream.status).end();
         return;
       }
@@ -291,7 +233,69 @@ function proxyRouter() {
       if (maybeHls) {
         const text = await upstream.text();
         if (text.includes("#EXTM3U")) {
-          const body = rewriteM3u8(text, finalUrl, referer, ua, cookie, xvs, vimeos);
+          let originHost = "";
+          try {
+            originHost = normalizeHost(new URL(finalUrl).hostname);
+          } catch (_) {
+            originHost = "";
+          }
+          const config = configFromEnv(originHost);
+          const analysis = analyzePlaylist(text, finalUrl, { ...config, inheritQuery: vimeos });
+          logDropped(analysis.dropped);
+
+          const ctx = { referer, ua, cookie, xvs };
+
+          if (analysis.isMaster) {
+            let variantAllow = null;
+            if (validateVariantsEnabled() && analysis.variants.length) {
+              variantAllow = await validateVariants(
+                analysis.variants,
+                headers,
+                config,
+                abortController.signal
+              );
+              if (variantAllow.size === 0) {
+                // eslint-disable-next-line no-console
+                console.warn(
+                  `[proxy] no viable variant for ${safeLogTarget(finalUrl)} (variants=${analysis.variants.length})`
+                );
+                res.status(502).json({ error: "hls_no_viable_variant" });
+                return;
+              }
+            }
+            const body = renderPlaylist(analysis, ctx, variantAllow ? { variantAllow } : {});
+            res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+            res.status(upstream.status === 206 ? 206 : 200).send(body);
+            return;
+          }
+
+          // Media playlist: must contain at least one non-blocked segment.
+          if (!analysis.segments.length) {
+            // eslint-disable-next-line no-console
+            console.warn(`[proxy] empty media playlist for ${safeLogTarget(finalUrl)}`);
+            res.status(502).json({ error: "hls_no_segments" });
+            return;
+          }
+          if (validateSegmentsEnabled()) {
+            const cached = cacheGetProbe(finalUrl);
+            let ok = cached;
+            if (ok === undefined) {
+              ok = await probeSegments(
+                analysis.segments,
+                headers,
+                probeTimeoutMs(),
+                abortController.signal
+              );
+              if (!abortController.signal.aborted) cacheSetProbe(finalUrl, ok);
+            }
+            if (!ok) {
+              // eslint-disable-next-line no-console
+              console.warn(`[proxy] broken media playlist for ${safeLogTarget(finalUrl)}`);
+              res.status(502).json({ error: "hls_broken_segments" });
+              return;
+            }
+          }
+          const body = renderPlaylist(analysis, ctx);
           res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
           res.status(upstream.status === 206 ? 206 : 200).send(body);
           return;
@@ -311,7 +315,7 @@ function proxyRouter() {
       const len = upstream.headers.get("content-length");
       const cr = upstream.headers.get("content-range");
 
-      // Strip fake PNG wrapper from disguised MPEG-TS segments without buffering the whole file.
+      // Strip fake PNG wrapper from disguised MPEG-TS segments without buffering.
       const rangeHeader = String(req.headers.range || "").trim();
       const canStripPng = !rangeHeader || /^bytes=0-$/i.test(rangeHeader);
       if (canStripPng && /\.ts$/i.test(req.params.name || "")) {
@@ -335,10 +339,8 @@ function proxyRouter() {
         const head = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
         const offset = findTsAfterPng(head);
 
-        // Some playlists interleave PNG-only "ad" placeholders (a ~70 byte 1x1 PNG with no
-        // MPEG-TS payload). Returning that raw PNG makes ffmpeg's HLS demuxer fail
-        // ("detected format png_pipe" / "Invalid data") and playback stops. Reply with an
-        // empty TS segment so the player simply skips it.
+        // PNG-only "ad" placeholders (~70 bytes, no MPEG-TS payload) make ffmpeg
+        // fail with png_pipe/Invalid data. Reply with an empty TS to skip them.
         const isPngAd =
           offset === 0 &&
           head.length >= PNG_SIG.length &&
@@ -386,7 +388,7 @@ function proxyRouter() {
         return;
       }
 
-      // Binary (MP4/segments/etc.): stream straight through, never buffer into RAM.
+      // Binary (MP4/segments/etc.): stream straight through, never buffer in RAM.
       res.status(upstream.status);
       res.setHeader("Content-Type", contentType || "application/octet-stream");
       if (len) res.setHeader("Content-Length", len);
@@ -411,6 +413,7 @@ function proxyRouter() {
       });
       nodeStream.pipe(res);
     } catch (err) {
+      if (abortController.signal.aborted) return;
       if (!res.headersSent) {
         res.status(502).json({ error: "proxy_failed", message: String(err && err.message) });
       } else {
@@ -420,6 +423,9 @@ function proxyRouter() {
           /* ignore */
         }
       }
+    } finally {
+      req.removeListener("aborted", abort);
+      res.removeListener("close", onResClose);
     }
   });
 
@@ -433,4 +439,6 @@ module.exports = {
   rewriteM3u8,
   assertSafeUrl,
   isPrivateIp,
+  // exported for tests / reuse
+  findTsAfterPng,
 };

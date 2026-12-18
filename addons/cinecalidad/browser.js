@@ -28,7 +28,8 @@ function getContext() {
     const launchOptions = {
       headless: true,
       proxy: proxyOption(),
-      args: ["--no-sandbox"],
+      userAgent: UA,
+      args: ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
     };
     if (PLAYWRIGHT_CHANNEL) launchOptions.channel = PLAYWRIGHT_CHANNEL;
 
@@ -50,12 +51,18 @@ function getContext() {
 
 // Resuelve el reto PlayGuard de un embed de vimeos.net y devuelve:
 // { masterUrl, xvs, referer }. Cierra la pagina al terminar (sin frames vivos).
-async function resolveVimeos(embedUrl, { timeoutMs = 45000 } = {}) {
+async function resolveVimeos(embedUrl, { timeoutMs = 45000, signal } = {}) {
+  if (signal && signal.aborted) return null;
   const ctx = await getContext();
+  if (signal && signal.aborted) return null;
   const page = await ctx.newPage();
   let masterUrl = null;
   let xvs = null;
+  let onAbort;
 
+  page.on("popup", (popup) => {
+    popup.close().catch(() => {});
+  });
   page.on("request", (r) => {
     if (/master\.m3u8/.test(r.url()) && r.method() === "GET" && !masterUrl) {
       masterUrl = r.url();
@@ -63,16 +70,24 @@ async function resolveVimeos(embedUrl, { timeoutMs = 45000 } = {}) {
     }
   });
 
+  if (signal) {
+    onAbort = () => {
+      page.close().catch(() => {});
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+
   try {
     await page
       .goto(embedUrl, { waitUntil: "domcontentloaded", timeout: timeoutMs })
       .catch(() => {});
     // Espera a que el reto PlayGuard se resuelva y el player pida el master.
     const deadline = Date.now() + timeoutMs;
-    while (!masterUrl && Date.now() < deadline) {
+    while (!masterUrl && Date.now() < deadline && !(signal && signal.aborted)) {
       await page.waitForTimeout(1000);
     }
   } finally {
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     await page.close().catch(() => {});
   }
 

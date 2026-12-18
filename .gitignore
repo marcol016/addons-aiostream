@@ -17,11 +17,27 @@ storage/
 *.db
 *.sqlite*
 
+# Build / cache / archives
+dist/
+build/
+.cache/
+coverage/
+*.tgz
+*.tar.gz
+*.zip
+
 # OS & IDE
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
 
-# Internal notes (never published)
-ANALISIS.md
+# Internal notes (personal, never published)
+AGENTS-interno.md
+
+# Local/test compose with personal paths & external volumes
+prueba-compose.yml
+
+# Local/test player harness (not published)
+web-player/
+docker/web-player.Dockerfile

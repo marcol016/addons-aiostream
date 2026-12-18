@@ -32,6 +32,16 @@ function jsonUnescape(raw) {
 async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const external = options.signal;
+  let onAbort;
+  if (external) {
+    if (external.aborted) {
+      controller.abort();
+    } else {
+      onAbort = () => controller.abort();
+      external.addEventListener("abort", onAbort, { once: true });
+    }
+  }
   try {
     const res = await fetch(url, {
       ...options,
@@ -41,6 +51,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
     return res;
   } finally {
     clearTimeout(timer);
+    if (external && onAbort) external.removeEventListener("abort", onAbort);
   }
 }
 

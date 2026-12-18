@@ -43,7 +43,8 @@ function safeOriginReferer(url, fallback) {
 }
 
 // Fast HTTP resolver for Vidara embeds (vidara.to/e/<code> -> redirected host /api/stream).
-async function resolveVidara(embedUrl, proxyUrl, timeoutMs = 12000) {
+async function resolveVidara(embedUrl, proxyUrl, timeoutMs = 12000, signal) {
+  if (signal && signal.aborted) return null;
   let u;
   try {
     u = new URL(embedUrl);
@@ -58,6 +59,11 @@ async function resolveVidara(embedUrl, proxyUrl, timeoutMs = 12000) {
   const dispatcher = makeProxyAgent(proxyUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let onAbort;
+  if (signal) {
+    onAbort = () => controller.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     const pageRes = await undiciFetch(embedUrl, {
       method: "GET",
@@ -91,6 +97,7 @@ async function resolveVidara(embedUrl, proxyUrl, timeoutMs = 12000) {
     return null;
   } finally {
     clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -132,7 +139,8 @@ function createBrowserManager({ proxyUrl = "", name = "addon" } = {}) {
       const launchOptions = {
         headless: true,
         proxy: parseProxyOption(proxyUrl),
-        args: ["--no-sandbox"],
+        userAgent: DEFAULT_UA,
+        args: ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
       };
       if (PLAYWRIGHT_CHANNEL) launchOptions.channel = PLAYWRIGHT_CHANNEL;
 
@@ -152,21 +160,31 @@ function createBrowserManager({ proxyUrl = "", name = "addon" } = {}) {
     return contextPromise;
   }
 
-  async function resolveEmbed(embedUrl, { timeoutMs = 45000 } = {}) {
+  async function resolveEmbed(embedUrl, { timeoutMs = 45000, signal } = {}) {
+    if (signal && signal.aborted) return null;
     // Try fast HTTP Vidara resolver first when applicable.
-    const vidara = await resolveVidara(embedUrl, proxyUrl);
+    const vidara = await resolveVidara(embedUrl, proxyUrl, 12000, signal);
     if (vidara && vidara.masterUrl) return vidara;
+    if (signal && signal.aborted) return null;
 
     await acquireSlot();
     let page;
+    let onAbort;
     let masterUrl = null;
     let xvs = null;
     let capturedReferer = null;
     let kind = "hls";
 
     try {
+      if (signal && signal.aborted) return null;
       const ctx = await getContext();
       page = await ctx.newPage();
+      if (signal) {
+        onAbort = () => {
+          page.close().catch(() => {});
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       // Embeds often open ad pop-unders via window.open. Close them immediately so they
       // don't accumulate across episodes in the shared persistent browser context.
       page.on("popup", (popup) => {
@@ -195,38 +213,46 @@ function createBrowserManager({ proxyUrl = "", name = "addon" } = {}) {
       await page.goto(embedUrl, { waitUntil: "domcontentloaded", timeout: timeoutMs }).catch(() => {});
 
       const deadline = Date.now() + timeoutMs;
-      let clicked = false;
-      while (!masterUrl && Date.now() < deadline) {
-        await page.waitForTimeout(800);
-        if (!masterUrl && !clicked && Date.now() + timeoutMs - 2500 < deadline) {
-          clicked = true;
-          // Check JWPlayer / <video> for players using preload="none" (e.g. nupload)
-          const domUrl = await page
-            .evaluate(() => {
-              try {
-                if (typeof window.jwplayer === "function") {
-                  const pl = window.jwplayer().getPlaylist();
-                  const src = pl && pl[0] && pl[0].sources && pl[0].sources[0] && pl[0].sources[0].file;
-                  if (src) return src;
-                }
-              } catch (_) {
-                /* ignore */
+      let nextClickAt = Date.now() + 1200;
+      while (!masterUrl && Date.now() < deadline && !(signal && signal.aborted)) {
+        await page.waitForTimeout(400);
+        if (masterUrl) break;
+        // Check JWPlayer / <video> for players using preload="none" (e.g. nupload)
+        const domUrl = await page
+          .evaluate(() => {
+            try {
+              if (typeof window.jwplayer === "function") {
+                const pl = window.jwplayer().getPlaylist();
+                const src = pl && pl[0] && pl[0].sources && pl[0].sources[0] && pl[0].sources[0].file;
+                if (src) return src;
               }
-              const k = document.querySelector("#kahs");
-              if (k) k.remove();
-              const v = document.querySelector("video");
-              const vs = v && (v.currentSrc || v.src || (v.querySelector("source") && v.querySelector("source").src));
-              if (vs && /^https?:/i.test(vs)) return vs;
-              return null;
-            })
-            .catch(() => null);
-          if (domUrl && /^https?:/i.test(domUrl)) {
-            masterUrl = domUrl;
-            capturedReferer = safeOriginReferer(page.url(), null);
-            kind = /\.mp4(\?|$)/i.test(domUrl) ? "mp4" : "hls";
-            break;
+            } catch (_) {
+              /* ignore */
+            }
+            const k = document.querySelector("#kahs");
+            if (k) k.remove();
+            const v = document.querySelector("video");
+            const vs = v && (v.currentSrc || v.src || (v.querySelector("source") && v.querySelector("source").src));
+            if (vs && /^https?:/i.test(vs)) return vs;
+            return null;
+          })
+          .catch(() => null);
+        if (domUrl && /^https?:/i.test(domUrl)) {
+          masterUrl = domUrl;
+          capturedReferer = safeOriginReferer(page.url(), null);
+          kind = /\.mp4(\?|$)/i.test(domUrl) ? "mp4" : "hls";
+          break;
+        }
+        if (Date.now() >= nextClickAt) {
+          nextClickAt = Date.now() + 1200;
+          const playButton = page.locator("button").filter({ hasText: /^play video$/i }).first();
+          const clickedButton = await playButton
+            .click({ timeout: 500 })
+            .then(() => true)
+            .catch(() => false);
+          if (!clickedButton) {
+            await page.mouse.click(640, 360).catch(() => {});
           }
-          await page.mouse.click(640, 360).catch(() => {});
         }
       }
 
@@ -241,6 +267,7 @@ function createBrowserManager({ proxyUrl = "", name = "addon" } = {}) {
     } catch (_) {
       return null;
     } finally {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       if (page) await page.close().catch(() => {});
       releaseSlot();
     }

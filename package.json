@@ -7,7 +7,8 @@
     "start:animeav1": "node addons/animeav1/index.js",
     "start:cinecalidad": "node addons/cinecalidad/index.js",
     "start:repelis28": "node addons/repelis28/index.js",
-    "start:mhdflix": "node addons/mhdflix/index.js"
+    "start:mhdflix": "node addons/mhdflix/index.js",
+    "start:vorek": "node addons/vorek/index.js"
   },
   "dependencies": {
     "express": "^4.19.2",

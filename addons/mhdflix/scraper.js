@@ -1,10 +1,13 @@
 "use strict";
 
-const { DEFAULT_UA, findBestMatch, withTimeout } = require("../../common/util");
+const { DEFAULT_UA, findBestMatch } = require("../../common/util");
 const { isExternalId, baseId, parseSeasonEpisode } = require("../../common/ids");
 const { resolveTitle, resolveLocalizedTitle } = require("../../common/cinemeta");
 const { classifyLanguage, buildStream, finalizeStreams } = require("../../common/ranking");
 const { buildProxyPath } = require("../../common/proxy");
+const { needsProxyForStream } = require("../../common/hls");
+const { resolveFirstEmbed } = require("../../common/embed-race");
+const { probeStreamPlayable, probeHeadersFor } = require("../../common/hls-probe");
 const { TTLCache } = require("../../common/cache");
 const { fetchJson } = require("./fetch");
 const { resolveEmbed } = require("./browser");
@@ -13,22 +16,35 @@ const BASE = (process.env.MHDFLIX_URL || "https://ww2.mhdflix.com").replace(/\/+
 const PUBLIC_BASE = (process.env.MHDFLIX_PUBLIC_URL || "").replace(/\/+$/, "");
 const STREAM_TIMEOUT = Number(process.env.STREAM_TIMEOUT_MS || 60000);
 const STREAM_TTL = Number(process.env.CACHE_TTL_STREAM_MS || 45 * 60 * 1000);
+// Prefer Direct Play when the CDN needs no special headers. MHDFLIX_DIRECT_PLAY=0 forces proxy.
+const DIRECT_PLAY = process.env.MHDFLIX_DIRECT_PLAY !== "0";
+// Skip resolved streams whose segments don't actually load (dead CDN) and fall
+// through to the next embed/server. VALIDATE_STREAM_PLAYABLE=0 disables it.
+const VALIDATE_PLAYABLE = process.env.VALIDATE_STREAM_PLAYABLE !== "0";
 
 const cache = new TTLCache(45 * 60 * 1000, 2000);
 
 // Prioridad segun tasa de exito real verificada en los hosters de mhdflix.
 const SERVER_PRIORITY = {
-  vidara: 0,
+  "vidhigh-play": 0,
+  vidhidepre: 0,
+  vidhidepro: 0,
+  vidhide: 0,
+  vidara: 1,
   morencius: 1,
   nupload: 2,
-  vidhidepro: 3,
-  vidhide: 3,
   vimeos: 3,
-  streamwish: 4,
-  flaswish: 4,
-  sfastwish: 4,
-  filemoon: 5,
+  filemoon: 4,
+  streamwish: 5,
   voe: 6,
+  wishonly: 7,
+  flaswish: 9,
+  sfastwish: 9,
+  streamtape: 9,
+  waaw: 9,
+  doodstream: 9,
+  uqload: 9,
+  luluvdo: 9,
 };
 
 const SKIP_SERVERS = new Set(["netu", "abyssplayer", "vudeo", "youtube"]);
@@ -104,26 +120,37 @@ async function resolveLinks(links, base) {
     .filter((c) => !SKIP_SERVERS.has(c.serverKey))
     .sort((a, b) => a.score - b.score);
 
-  const streams = [];
-  for (const item of candidates.slice(0, 5)) {
-    const resolved = await withTimeout(resolveEmbed(item.url), STREAM_TIMEOUT, null);
-    if (!resolved || !resolved.masterUrl) continue;
-    const kind = resolved.kind || "hls";
-    streams.push(
-      buildStream({
-        provider: "Mhdflix",
-        url: proxyUrl(resolved.masterUrl, resolved.referer, base, resolved.xvs, kind),
-        language: item.language,
-        quality: item.quality,
-        server: item.server,
-        kind,
-        referer: resolved.referer,
-        userAgent: DEFAULT_UA,
-      })
-    );
-    if (streams.length >= 2) break;
-  }
-  return finalizeStreams(streams);
+  const winner = await resolveFirstEmbed(
+    candidates.slice(0, 6),
+    (item, { signal, timeoutMs }) => resolveEmbed(item.url, { signal, timeoutMs }),
+    {
+      timeoutMs: STREAM_TIMEOUT,
+      validate: VALIDATE_PLAYABLE
+        ? (resolved, _item, { signal }) =>
+            probeStreamPlayable(resolved.masterUrl, probeHeadersFor(resolved, DEFAULT_UA), signal)
+        : undefined,
+    }
+  );
+  if (!winner) return [];
+
+  const item = winner.item;
+  const resolved = winner.value;
+  const kind = resolved.kind || "hls";
+  const url = needsProxyForStream(resolved, { directPlay: DIRECT_PLAY })
+    ? proxyUrl(resolved.masterUrl, resolved.referer, base, resolved.xvs, kind)
+    : resolved.masterUrl;
+  return finalizeStreams([
+    buildStream({
+      provider: "Mhdflix",
+      url,
+      language: item.language,
+      quality: item.quality,
+      server: item.server,
+      kind,
+      referer: resolved.referer,
+      userAgent: DEFAULT_UA,
+    }),
+  ]);
 }
 
 async function stream({ type, id, base }) {

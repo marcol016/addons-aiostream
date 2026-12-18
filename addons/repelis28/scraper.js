@@ -1,11 +1,14 @@
 "use strict";
 
 const crypto = require("crypto");
-const { DEFAULT_UA, stripTags, findBestMatch, withTimeout } = require("../../common/util");
+const { DEFAULT_UA, stripTags, findBestMatch } = require("../../common/util");
 const { isExternalId, baseId, parseSeasonEpisode } = require("../../common/ids");
 const { resolveTitle, resolveLocalizedTitle } = require("../../common/cinemeta");
 const { buildStream, finalizeStreams } = require("../../common/ranking");
 const { buildProxyPath } = require("../../common/proxy");
+const { resolveFirstEmbed } = require("../../common/embed-race");
+const { needsProxyForStream } = require("../../common/hls");
+const { probeStreamPlayable, probeHeadersFor } = require("../../common/hls-probe");
 const { TTLCache } = require("../../common/cache");
 const { fetchHtml, fetchJson } = require("./fetch");
 const { resolveEmbed } = require("./browser");
@@ -14,6 +17,12 @@ const BASE = (process.env.REPELIS28_URL || "https://repelis28.org").replace(/\/+
 const PUBLIC_BASE = (process.env.REPELIS28_PUBLIC_URL || "").replace(/\/+$/, "");
 const STREAM_TIMEOUT = Number(process.env.STREAM_TIMEOUT_MS || 60000);
 const STREAM_TTL = Number(process.env.CACHE_TTL_STREAM_MS || 45 * 60 * 1000);
+// Prefer Direct Play when the CDN needs no special headers (no proxy overhead,
+// no forced remux). Set REPELIS28_DIRECT_PLAY=0 to always proxy.
+const DIRECT_PLAY = process.env.REPELIS28_DIRECT_PLAY !== "0";
+// Skip resolved streams whose segments don't actually load (dead CDN) and fall
+// through to the next embed/server. VALIDATE_STREAM_PLAYABLE=0 disables it.
+const VALIDATE_PLAYABLE = process.env.VALIDATE_STREAM_PLAYABLE !== "0";
 
 const cache = new TTLCache(45 * 60 * 1000, 2000);
 
@@ -118,25 +127,37 @@ async function resolveVidurlPath(vidurlPath, base) {
       .sort((a, b) => (SERVER_ORDER[a.server] ?? 9) - (SERVER_ORDER[b.server] ?? 9));
 
     const language = mapLanguage(file.video_language);
-    for (const embed of embeds.slice(0, 3)) {
-      const resolved = await withTimeout(resolveEmbed(embed.url), STREAM_TIMEOUT, null);
-      if (!resolved || !resolved.masterUrl) continue;
-      const kind = resolved.kind || "hls";
-      streams.push(
-        buildStream({
-          provider: "Repelis28",
-          url: proxyUrl(resolved.masterUrl, resolved.referer, base, resolved.xvs, kind),
-          language,
-          quality: kind === "mp4" ? "MP4" : "HLS",
-          server: embed.server || "Embed69",
-          kind,
-          referer: resolved.referer,
-          userAgent: DEFAULT_UA,
-        })
-      );
-      if (streams.length >= 2) break;
-    }
-    if (streams.length) break;
+    const winner = await resolveFirstEmbed(
+      embeds.slice(0, 3),
+      (embed, { signal, timeoutMs }) => resolveEmbed(embed.url, { signal, timeoutMs }),
+      {
+        timeoutMs: STREAM_TIMEOUT,
+        validate: VALIDATE_PLAYABLE
+          ? (resolved, _embed, { signal }) =>
+              probeStreamPlayable(resolved.masterUrl, probeHeadersFor(resolved, DEFAULT_UA), signal)
+          : undefined,
+      }
+    );
+    if (!winner) continue;
+    const embed = winner.item;
+    const resolved = winner.value;
+    const kind = resolved.kind || "hls";
+    const url = needsProxyForStream(resolved, { directPlay: DIRECT_PLAY })
+      ? proxyUrl(resolved.masterUrl, resolved.referer, base, resolved.xvs, kind)
+      : resolved.masterUrl;
+    streams.push(
+      buildStream({
+        provider: "Repelis28",
+        url,
+        language,
+        quality: kind === "mp4" ? "MP4" : "HLS",
+        server: embed.server || "Embed69",
+        kind,
+        referer: resolved.referer,
+        userAgent: DEFAULT_UA,
+      })
+    );
+    break;
   }
   return streams;
 }
